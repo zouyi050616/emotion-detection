@@ -1,0 +1,10 @@
+opencv-python==4.8.1.78
+numpy
+pandas
+matplotlib
+pillow
+torch
+torchvision
+scikit-learn
+tqdm
+requests
