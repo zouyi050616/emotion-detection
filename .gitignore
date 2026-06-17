@@ -1,0 +1,10 @@
+*.DS_Store
+Outputs/dataset/fer2013_imagefolder/
+Outputs/dataset/rafdb/
+Outputs/test_images/
+Outputs/predictions/
+Outputs/dataset/
+Outputs/realtime_captures/
+Outputs/camera/
+Outputs/models/convnext_tiny_rafdb.pth
+Outputs/models/convnext_tiny_rafdb_optimized.pth

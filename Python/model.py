@@ -1,5 +1,6 @@
 import torch
 from torch import nn
+from torchvision import models
 
 
 class EmotionCNN(nn.Module):
@@ -52,3 +53,42 @@ class EmotionCNN(nn.Module):
 
 def build_model(num_classes: int) -> EmotionCNN:
     return EmotionCNN(num_classes=num_classes)
+
+
+def build_convnext_tiny(num_classes: int, pretrained: bool = True) -> nn.Module:
+    """Build ConvNeXt-Tiny and replace the ImageNet classifier."""
+    model = build_image_model("convnext_tiny", num_classes, pretrained)
+    return model
+
+
+def build_convnext_small(num_classes: int, pretrained: bool = True) -> nn.Module:
+    """Build ConvNeXt-Small and replace the ImageNet classifier."""
+    model = build_image_model("convnext_small", num_classes, pretrained)
+    return model
+
+
+def build_image_model(architecture: str, num_classes: int, pretrained: bool = True) -> nn.Module:
+    """Build a supported ImageNet-pretrained classifier for expression fine-tuning."""
+    architecture = architecture.lower()
+    if architecture == "convnext_tiny":
+        weights = models.ConvNeXt_Tiny_Weights.IMAGENET1K_V1 if pretrained else None
+        model = models.convnext_tiny(weights=weights)
+    elif architecture == "convnext_small":
+        weights = models.ConvNeXt_Small_Weights.IMAGENET1K_V1 if pretrained else None
+        model = models.convnext_small(weights=weights)
+    else:
+        raise ValueError(f"Unsupported architecture: {architecture}")
+
+    in_features = model.classifier[2].in_features
+    model.classifier[2] = nn.Linear(in_features, num_classes)
+    return model
+
+
+def freeze_backbone(model: nn.Module) -> None:
+    for name, parameter in model.named_parameters():
+        parameter.requires_grad = name.startswith("classifier")
+
+
+def unfreeze_all(model: nn.Module) -> None:
+    for parameter in model.parameters():
+        parameter.requires_grad = True
