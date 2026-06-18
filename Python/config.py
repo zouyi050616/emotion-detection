@@ -15,7 +15,8 @@ REPORT_DIR = OUTPUTS_DIR / "training_reports"
 TEST_IMAGE_DIR = OUTPUTS_DIR / "test_images"
 
 MODEL_INPUT_SIZE = 224
-DEFAULT_STRONG_MODEL_PATH = MODEL_DIR / "convnext_small_rafdb_macro_f1.pth"
+DEFAULT_STRONG_MODEL_PATH = MODEL_DIR / "convnext_small_val_acc_wsqrt_light.pth"
+DEFAULT_MACRO_MODEL_PATH = MODEL_DIR / "convnext_small_rafdb_macro_f1.pth"
 LEGACY_TINY_MODEL_PATH = MODEL_DIR / "convnext_tiny_rafdb.pth"
 DEFAULT_MODEL_PATH = DEFAULT_STRONG_MODEL_PATH
 YUNET_MODEL_PATH = YUNET_DIR / "face_detection_yunet_2023mar.onnx"

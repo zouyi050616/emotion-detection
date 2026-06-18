@@ -1,5 +1,6 @@
 import argparse
 import json
+import sys
 from collections import Counter
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -19,6 +20,10 @@ from data_utils import choose_device, set_seed
 from model import build_image_model, freeze_backbone, unfreeze_all
 
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(line_buffering=True)
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Fine-tune ConvNeXt models on RAF-DB.")
     parser.add_argument("--data-dir", type=Path, default=DATASET_DIR / "rafdb")
@@ -32,15 +37,29 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--focal-gamma", type=float, default=0.0, help="Use focal loss when > 0.")
     parser.add_argument("--weighted-sampler", action="store_true", help="Sample classes uniformly during training.")
     parser.add_argument("--no-class-weights", action="store_true", help="Disable class weights in the loss.")
+    parser.add_argument(
+        "--class-weight-power",
+        type=float,
+        default=1.0,
+        help="Class weight strength. 1.0=inverse frequency, 0.5=sqrt inverse frequency, 0.0=equal weights.",
+    )
+    parser.add_argument("--label-smoothing", type=float, default=0.05)
+    parser.add_argument(
+        "--augment-strength",
+        choices=("standard", "light", "none"),
+        default="standard",
+        help="Training augmentation strength.",
+    )
+    parser.add_argument("--no-heavy-augment", action="store_true", help="Alias for --augment-strength light.")
     parser.add_argument("--image-size", type=int, default=MODEL_INPUT_SIZE)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--num-workers", type=int, default=0)
     parser.add_argument("--model-out", type=Path, default=DEFAULT_STRONG_MODEL_PATH)
-    parser.add_argument("--report-prefix", type=str, default="convnext_small_macro_f1")
+    parser.add_argument("--report-prefix", type=str, default="convnext_small_val_acc")
     parser.add_argument(
         "--save-metric",
         choices=("val_acc", "val_macro_f1", "val_balanced_acc"),
-        default="val_macro_f1",
+        default="val_acc",
         help="Metric used to keep the best checkpoint.",
     )
     parser.add_argument("--mixup-alpha", type=float, default=0.0, help="Enable MixUp when > 0.")
@@ -49,34 +68,60 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def build_transforms(image_size: int):
-    train_transform = transforms.Compose(
-        [
+def build_transforms(image_size: int, augment_strength: str):
+    normalize = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+    if augment_strength == "standard":
+        train_steps = [
             transforms.Resize((image_size + 32, image_size + 32)),
             transforms.RandomResizedCrop(image_size, scale=(0.78, 1.0), ratio=(0.9, 1.1)),
             transforms.RandomHorizontalFlip(p=0.5),
             transforms.RandomRotation(degrees=10),
             transforms.ColorJitter(brightness=0.20, contrast=0.20, saturation=0.10),
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            normalize,
             transforms.RandomErasing(p=0.15, scale=(0.02, 0.08), ratio=(0.3, 3.3)),
         ]
-    )
+    elif augment_strength == "light":
+        train_steps = [
+            transforms.Resize((image_size + 16, image_size + 16)),
+            transforms.RandomResizedCrop(image_size, scale=(0.90, 1.0), ratio=(0.95, 1.05)),
+            transforms.RandomHorizontalFlip(p=0.5),
+            transforms.RandomRotation(degrees=5),
+            transforms.ColorJitter(brightness=0.08, contrast=0.08, saturation=0.05),
+            transforms.ToTensor(),
+            normalize,
+        ]
+    elif augment_strength == "none":
+        train_steps = [
+            transforms.Resize((image_size, image_size)),
+            transforms.ToTensor(),
+            normalize,
+        ]
+    else:
+        raise ValueError(f"Unsupported augment strength: {augment_strength}")
+
+    train_transform = transforms.Compose(train_steps)
     eval_transform = transforms.Compose(
         [
             transforms.Resize((image_size, image_size)),
             transforms.ToTensor(),
-            transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225]),
+            normalize,
         ]
     )
     return train_transform, eval_transform
 
 
-def class_weight_from_dataset(dataset: datasets.ImageFolder) -> torch.Tensor:
+def class_weight_from_dataset(dataset: datasets.ImageFolder, power: float = 1.0) -> torch.Tensor:
     counts = Counter(target for _, target in dataset.samples)
     total = sum(counts.values())
     num_classes = len(dataset.classes)
-    return torch.tensor([total / max(num_classes * counts[i], 1) for i in range(num_classes)], dtype=torch.float32)
+    if power <= 0:
+        return torch.ones(num_classes, dtype=torch.float32)
+    weights = torch.tensor(
+        [(total / max(num_classes * counts[i], 1)) ** power for i in range(num_classes)],
+        dtype=torch.float32,
+    )
+    return weights / weights.mean()
 
 
 def one_hot_targets(targets: torch.Tensor, num_classes: int, label_smoothing: float = 0.05) -> torch.Tensor:
@@ -119,8 +164,9 @@ def mix_batch(
     mixup_alpha: float,
     cutmix_alpha: float,
     mix_prob: float,
+    label_smoothing: float,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
-    soft_targets = one_hot_targets(targets, num_classes)
+    soft_targets = one_hot_targets(targets, num_classes, label_smoothing=label_smoothing)
     if torch.rand(1).item() >= mix_prob or (mixup_alpha <= 0 and cutmix_alpha <= 0):
         return images, soft_targets
 
@@ -188,6 +234,7 @@ def run_epoch(
     mixup_alpha: float = 0.0,
     cutmix_alpha: float = 0.0,
     mix_prob: float = 0.5,
+    label_smoothing: float = 0.05,
 ) -> Tuple[float, float]:
     is_train = optimizer is not None
     model.train(is_train)
@@ -210,6 +257,7 @@ def run_epoch(
                     mixup_alpha=mixup_alpha,
                     cutmix_alpha=cutmix_alpha,
                     mix_prob=mix_prob,
+                    label_smoothing=label_smoothing,
                 )
                 logits = model(images)
                 loss = soft_cross_entropy(logits, soft_targets, class_weights)
@@ -248,6 +296,9 @@ def classification_metrics(y_true: List[int], y_pred: List[int]) -> Dict[str, fl
 
 
 def save_history_plot(history: Dict[str, List[float]], out_path: Path) -> None:
+    if not history["train_loss"]:
+        return
+
     epochs = range(1, len(history["train_loss"]) + 1)
     plt.figure(figsize=(13, 4))
     plt.subplot(1, 3, 1)
@@ -279,8 +330,10 @@ def main() -> None:
     args = parse_args()
     ensure_output_dirs()
     set_seed(args.seed)
+    if args.no_heavy_augment:
+        args.augment_strength = "light"
 
-    train_transform, eval_transform = build_transforms(args.image_size)
+    train_transform, eval_transform = build_transforms(args.image_size, args.augment_strength)
     train_dataset = datasets.ImageFolder(args.data_dir / "train", transform=train_transform)
     val_dataset = datasets.ImageFolder(args.data_dir / "val", transform=eval_transform)
     test_dataset = datasets.ImageFolder(args.data_dir / "test", transform=eval_transform)
@@ -298,11 +351,14 @@ def main() -> None:
 
     device = choose_device()
     model = build_image_model(args.architecture, num_classes=len(train_dataset.classes), pretrained=True).to(device)
-    class_weights = None if args.no_class_weights else class_weight_from_dataset(train_dataset).to(device)
+    class_weights = None if args.no_class_weights else class_weight_from_dataset(
+        train_dataset,
+        power=args.class_weight_power,
+    ).to(device)
     if args.focal_gamma > 0:
-        criterion = FocalLoss(alpha=class_weights, gamma=args.focal_gamma, label_smoothing=0.05)
+        criterion = FocalLoss(alpha=class_weights, gamma=args.focal_gamma, label_smoothing=args.label_smoothing)
     else:
-        criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=0.05)
+        criterion = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=args.label_smoothing)
 
     best_score = -1.0
     history: Dict[str, List[float]] = {
@@ -320,7 +376,11 @@ def main() -> None:
     print(f"Train/val/test: {len(train_dataset)}/{len(val_dataset)}/{len(test_dataset)}")
     print(f"Weighted sampler: {args.weighted_sampler}")
     print(f"Class weights: {not args.no_class_weights}")
+    print(f"Class weight power: {args.class_weight_power}")
+    print(f"Class weights tensor: {None if class_weights is None else [round(float(x), 4) for x in class_weights.cpu()]}")
     print(f"Loss: {'focal' if args.focal_gamma > 0 else 'cross_entropy'}")
+    print(f"Label smoothing: {args.label_smoothing}")
+    print(f"Augment strength: {args.augment_strength}")
     print(f"Save metric: {args.save_metric}")
     print(f"MixUp alpha: {args.mixup_alpha}, CutMix alpha: {args.cutmix_alpha}, mix prob: {args.mix_prob}")
 
@@ -353,6 +413,7 @@ def main() -> None:
                 mixup_alpha=args.mixup_alpha,
                 cutmix_alpha=args.cutmix_alpha,
                 mix_prob=args.mix_prob,
+                label_smoothing=args.label_smoothing,
             )
             val_loss, val_acc = run_epoch(model, val_loader, criterion, device)
             val_true, val_pred = evaluate_predictions(model, val_loader, device)
@@ -394,7 +455,7 @@ def main() -> None:
                 )
                 print(f"Saved best model to {args.model_out} ({args.save_metric}={best_score:.4f})")
 
-    checkpoint = torch.load(args.model_out, map_location=device)
+    checkpoint = torch.load(args.model_out, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model_state"])
     y_true, y_pred = evaluate_predictions(model, test_loader, device)
     test_metrics = classification_metrics(y_true, y_pred)
@@ -424,8 +485,11 @@ def main() -> None:
         "weight_decay": args.weight_decay,
         "weighted_sampler": args.weighted_sampler,
         "class_weights": not args.no_class_weights,
+        "class_weight_power": args.class_weight_power,
         "loss": "focal" if args.focal_gamma > 0 else "cross_entropy",
         "focal_gamma": args.focal_gamma,
+        "label_smoothing": args.label_smoothing,
+        "augment_strength": args.augment_strength,
         "mixup_alpha": args.mixup_alpha,
         "cutmix_alpha": args.cutmix_alpha,
         "mix_prob": args.mix_prob,

@@ -1,4 +1,6 @@
 *.DS_Store
+__pycache__/
+*.py[cod]
 Outputs/dataset/fer2013_imagefolder/
 Outputs/dataset/rafdb/
 Outputs/test_images/
@@ -8,3 +10,6 @@ Outputs/realtime_captures/
 Outputs/camera/
 Outputs/models/convnext_tiny_rafdb.pth
 Outputs/models/convnext_tiny_rafdb_optimized.pth
+Outputs/models/convnext_small_rafdb_macro_f1.pth
+output
+Outputs/models/convnext_small_val_acc_wsqrt_light.pth

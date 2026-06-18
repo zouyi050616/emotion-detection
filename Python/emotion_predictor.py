@@ -10,10 +10,14 @@ from config import DEFAULT_MODEL_PATH, MODEL_INPUT_SIZE
 from model import build_image_model, build_model
 
 
+def load_checkpoint(model_path: Path, device: torch.device):
+    return torch.load(model_path, map_location=device, weights_only=False)
+
+
 class EmotionPredictor:
     def __init__(self, model_path: Path = DEFAULT_MODEL_PATH) -> None:
         self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-        checkpoint = torch.load(model_path, map_location=self.device)
+        checkpoint = load_checkpoint(model_path, self.device)
         self.class_names: List[str] = checkpoint["class_names"]
         self.image_size = int(checkpoint.get("image_size", MODEL_INPUT_SIZE))
         self.architecture = checkpoint.get("architecture", "convnext_tiny")
@@ -54,7 +58,7 @@ class EmotionPredictor:
 class CnnEmotionPredictor:
     def __init__(self, model_path: Path) -> None:
         self.device = torch.device("mps" if torch.backends.mps.is_available() else "cpu")
-        checkpoint = torch.load(model_path, map_location=self.device)
+        checkpoint = load_checkpoint(model_path, self.device)
         self.class_names: List[str] = checkpoint["class_names"]
         self.image_size = int(checkpoint.get("image_size", 48))
         self.model = build_model(num_classes=len(self.class_names))

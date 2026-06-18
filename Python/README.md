@@ -11,6 +11,12 @@ OpenCV YuNet 人脸检测
 
 所有代码文件放在 `Python` 文件夹中，所有运行输出保存到 `Outputs` 文件夹中。
 
+当前默认推理模型为：
+
+```text
+Outputs/models/convnext_small_val_acc_wsqrt_light.pth
+```
+
 ## 技术路线
 
 本项目采用“自行训练模型”的加分路线：
@@ -18,7 +24,8 @@ OpenCV YuNet 人脸检测
 - 使用 OpenCV YuNet 完成人脸检测。
 - 使用 RAF-DB 作为优先训练数据集。
 - 使用 PyTorch 加载 ImageNet 预训练的 ConvNeXt-Small，并在 RAF-DB 上微调。
-- 训练时同时记录 accuracy、macro-F1 和 balanced accuracy，默认按 macro-F1 保存最佳模型。
+- 训练时同时记录 accuracy、macro-F1 和 balanced accuracy。
+- 当前优化重点是通过可控对照实验提升总体正确率，不再默认叠加 MixUp/CutMix/Focal Loss。
 - 支持静态图片中的多人脸表情识别。
 - 支持摄像头视频流中的实时多人脸表情识别。
 - 使用连续帧概率平滑，减少实时识别时表情标签跳动。
@@ -43,9 +50,24 @@ Python/requirements.txt
 
 下面这些命令都在项目根目录 `/Users/zou/Documents/python/face` 下运行。
 
-### 1. ConvNeXt-Small 推荐训练
+### 1. 推荐训练对照实验
 
-推荐先训练更强的 ConvNeXt-Small，并按 `val_macro_f1` 保存最佳模型：
+不要一次叠加太多技巧。建议先跑三个对照实验，比较 `test accuracy`、`macro-F1` 和混淆矩阵。
+
+实验 A：复现 Tiny 基线
+
+```bash
+conda run -n opencv_env python Python/train_convnext_rafdb.py \
+  --architecture convnext_tiny \
+  --epochs-head 5 \
+  --epochs-finetune 25 \
+  --batch-size 32 \
+  --save-metric val_acc \
+  --model-out Outputs/models/convnext_tiny_recheck.pth \
+  --report-prefix convnext_tiny_recheck
+```
+
+实验 B：ConvNeXt-Small + 轻量增强 + 不使用类别权重
 
 ```bash
 conda run -n opencv_env python Python/train_convnext_rafdb.py \
@@ -54,30 +76,60 @@ conda run -n opencv_env python Python/train_convnext_rafdb.py \
   --epochs-finetune 30 \
   --batch-size 16 \
   --lr-finetune 5e-6 \
-  --save-metric val_macro_f1 \
-  --mixup-alpha 0.1 \
-  --cutmix-alpha 0.2 \
-  --mix-prob 0.35
+  --save-metric val_acc \
+  --augment-strength light \
+  --no-class-weights \
+  --model-out Outputs/models/convnext_small_val_acc_noweight_light.pth \
+  --report-prefix convnext_small_val_acc_noweight_light
 ```
 
-输出模型默认保存为：
+实验 C：ConvNeXt-Small + 轻量增强 + 平方根类别权重（最终使用）
 
-```text
-Outputs/models/convnext_small_rafdb_macro_f1.pth
+```bash
+conda run -n opencv_env python Python/train_convnext_rafdb.py \
+  --architecture convnext_small \
+  --epochs-head 5 \
+  --epochs-finetune 30 \
+  --batch-size 16 \
+  --lr-finetune 5e-6 \
+  --save-metric val_acc \
+  --augment-strength light \
+  --class-weight-power 0.5 \
+  --model-out Outputs/models/convnext_small_val_acc_wsqrt_light.pth \
+  --report-prefix convnext_small_val_acc_wsqrt_light
 ```
 
-训练完成后，`predict_image.py` 和 `realtime_camera.py` 的 ConvNeXt 默认权重也指向这个模型。旧的 Tiny 模型仍可通过 `--model Outputs/models/convnext_tiny_rafdb.pth` 手动指定。
+说明：
+
+- 当前不建议默认使用 `MixUp/CutMix/Focal Loss/WeightedRandomSampler`，因为上一轮实验显示它们会让模型过度预测 `disgust`，总体正确率下降。
+- `--class-weight-power 1.0` 是完整反频率权重，容易过度放大小类别。
+- `--class-weight-power 0.5` 是平方根反频率权重，是更温和的折中。
+- `--class-weight-power 0.0` 等价于类别权重全为 1。
+- `--augment-strength light` 会保留轻微裁剪、翻转、旋转和亮度扰动，但去掉随机擦除等较强增强。
 
 ### 2. ConvNeXt-Small 图片识别
 
-训练完成后，使用新模型识别图片。静态图片建议打开 TTA：
+训练完成后，图片识别默认加载表现最好的 ConvNeXt-Small 模型。静态图片可以打开 TTA。
+
+合照测试：
 
 ```bash
 conda run -n opencv_env python Python/predict_image.py \
-  --classifier convnext \
   --input Outputs/test_images/合照 \
-  --model Outputs/models/convnext_small_rafdb_macro_f1.pth \
   --out-dir Outputs/predictions/ConvNeXt-Small_photos_yunet_tta_thr0.60 \
+  --score-threshold 0.60 \
+  --face-margin 0.08 \
+  --tta \
+  --confidence-threshold 0.55 \
+  --fallback-label neutral
+```
+
+RAF-DB 单人脸测试图：
+
+```bash
+conda run -n opencv_env python Python/predict_image.py \
+  --input Outputs/test_images/convnext_tiny_rafdb_clear_success_images \
+  --out-dir Outputs/predictions/ConvNeXt-Small_rafdb_clear_success_images_yunet_tta_thr0.60 \
   --score-threshold 0.60 \
   --face-margin 0.08 \
   --tta \
@@ -87,7 +139,7 @@ conda run -n opencv_env python Python/predict_image.py \
 
 说明：
 
-- 默认 `--classifier convnext`，所以这一项也可以省略。
+- 默认 `--classifier convnext`，并默认加载 `Outputs/models/convnext_small_val_acc_wsqrt_light.pth`。
 - YuNet 负责人脸检测。
 - ConvNeXt-Small 负责表情分类。
 - `--tta` 会对原图和水平翻转图做概率平均，适合静态图片，实时摄像头不建议默认开启。
@@ -96,11 +148,10 @@ conda run -n opencv_env python Python/predict_image.py \
 
 ### 3. 摄像头实时识别
 
-实时视频建议指定 ConvNeXt-Small 模型，并启用连续帧平滑和低置信度回退：
+实时视频默认加载 ConvNeXt-Small 推荐模型，并启用连续帧平滑和低置信度回退：
 
 ```bash
 conda run -n opencv_env python Python/realtime_camera.py \
-  --model Outputs/models/convnext_small_rafdb_macro_f1.pth \
   --confidence-threshold 0.40 \
   --smooth-window 5 \
   --face-margin 0.0
@@ -114,12 +165,7 @@ conda run -n opencv_env python Python/realtime_camera.py \
   --score-threshold 0.60 \
   --face-margin 0.08
 ```
-修改置信度
-```bash
-conda run -n opencv_env python Python/realtime_camera.py --confidence-threshold 0.40 --smooth-window 5 --face-margin 0.0   
-```
                             
-
 
 如果摄像头不是默认编号：
 
@@ -210,10 +256,10 @@ conda run -n opencv_env python Python/prepare_rafdb.py --raf-root /path/to/RAF-D
 
 ## 第二步：训练 ConvNeXt-Small 表情识别模型
 
-推荐训练：
+推荐先跑实验 B 或实验 C，不要默认启用 MixUp/CutMix：
 
 ```bash
-conda run -n opencv_env python Python/train_convnext_rafdb.py --architecture convnext_small --epochs-head 5 --epochs-finetune 30 --batch-size 16 --lr-finetune 5e-6 --save-metric val_macro_f1 --mixup-alpha 0.1 --cutmix-alpha 0.2 --mix-prob 0.35
+conda run -n opencv_env python Python/train_convnext_rafdb.py --architecture convnext_small --epochs-head 5 --epochs-finetune 30 --batch-size 16 --lr-finetune 5e-6 --save-metric val_acc --augment-strength light --class-weight-power 0.5 --model-out Outputs/models/convnext_small_val_acc_wsqrt_light.pth --report-prefix convnext_small_val_acc_wsqrt_light
 ```
 
 训练策略：
@@ -222,23 +268,24 @@ conda run -n opencv_env python Python/train_convnext_rafdb.py --architecture con
 2. 替换最后分类层为 7 类表情。
 3. 第一阶段冻结主干，只训练分类头。
 4. 第二阶段解冻全模型，用小学习率微调。
-5. 使用随机裁剪、水平翻转、亮度/对比度扰动、轻微旋转、随机擦除等数据增强。
-6. 可选使用轻量 MixUp / CutMix，提升模型泛化能力。
-7. 默认按 `val_macro_f1` 保存最佳模型，避免模型只偏向 `happy`、`neutral` 等大类别。
+5. 使用轻量随机裁剪、水平翻转、亮度/对比度扰动和轻微旋转等数据增强。
+6. 可用 `--class-weight-power` 控制类别权重强度，避免过度放大 `fear/disgust`。
+7. 默认按 `val_acc` 保存最佳模型，优先提高总体正确率。
+8. 如果要照顾小类别，再单独跑 `--save-metric val_macro_f1` 作为对照，不要直接替代 accuracy 版本。
 
 推荐训练输出：
 
 ```text
-Outputs/models/convnext_small_rafdb_macro_f1.pth
-Outputs/training_reports/convnext_small_macro_f1_training_report.json
-Outputs/training_reports/convnext_small_macro_f1_training_history.png
+Outputs/models/convnext_small_val_acc_wsqrt_light.pth
+Outputs/training_reports/convnext_small_val_acc_wsqrt_light_training_report.json
+Outputs/training_reports/convnext_small_val_acc_wsqrt_light_training_history.png
 ```
 
 其中：
 
-- `convnext_small_rafdb_macro_f1.pth` 是推荐用于图片识别和实时识别的模型。
-- `convnext_small_macro_f1_training_report.json` 保存准确率、macro-F1、balanced accuracy、分类报告和混淆矩阵。
-- `convnext_small_macro_f1_training_history.png` 保存训练/验证损失、准确率和验证指标曲线。
+- `convnext_small_val_acc_wsqrt_light.pth` 是推荐先测试的高总体正确率模型。
+- `convnext_small_val_acc_wsqrt_light_training_report.json` 保存准确率、macro-F1、balanced accuracy、分类报告和混淆矩阵。
+- `convnext_small_val_acc_wsqrt_light_training_history.png` 保存训练/验证损失、准确率和验证指标曲线。
 
 如果机器显存或内存压力较大，可以退回 ConvNeXt-Tiny：
 
@@ -246,7 +293,7 @@ Outputs/training_reports/convnext_small_macro_f1_training_history.png
 conda run -n opencv_env python Python/train_convnext_rafdb.py --architecture convnext_tiny --epochs-head 5 --epochs-finetune 25 --batch-size 32 --model-out Outputs/models/convnext_tiny_rafdb.pth --report-prefix convnext_tiny
 ```
 
-不建议继续优先使用 `WeightedRandomSampler + Focal Loss` 作为主路线，因为当前 optimized 报告里它没有明显提升整体准确率和 macro-F1。
+不建议继续优先使用 `WeightedRandomSampler + Focal Loss + MixUp/CutMix` 作为主路线，因为当前实验里它们没有提升整体准确率，反而增加了 `disgust` 误判。
 
 ## 第三步：下载公开测试图片
 
@@ -266,10 +313,32 @@ Outputs/test_images
 
 ## 第四步：图片表情识别
 
-训练好模型后运行。推荐指定 ConvNeXt-Small 模型，并对静态图片启用 TTA：
+训练好模型后运行。默认使用实验中表现最好的 ConvNeXt-Small 模型，并对静态图片启用 TTA。
+
+合照测试：
 
 ```bash
-conda run -n opencv_env python Python/predict_image.py --input Outputs/test_images --model Outputs/models/convnext_small_rafdb_macro_f1.pth --tta
+conda run -n opencv_env python Python/predict_image.py \
+  --input Outputs/test_images/合照 \
+  --out-dir Outputs/predictions/ConvNeXt-Small_photos_yunet_tta_thr0.60 \
+  --score-threshold 0.60 \
+  --face-margin 0.08 \
+  --tta \
+  --confidence-threshold 0.55 \
+  --fallback-label neutral
+```
+
+RAF-DB 单人脸测试图：
+
+```bash
+conda run -n opencv_env python Python/predict_image.py \
+  --input Outputs/test_images/convnext_tiny_rafdb_clear_success_images \
+  --out-dir Outputs/predictions/ConvNeXt-Small_rafdb_clear_success_images_yunet_tta_thr0.60 \
+  --score-threshold 0.60 \
+  --face-margin 0.08 \
+  --tta \
+  --confidence-threshold 0.55 \
+  --fallback-label neutral
 ```
 
 识别流程：
@@ -288,7 +357,7 @@ conda run -n opencv_env python Python/predict_image.py --input Outputs/test_imag
 
 推荐使用方式：
 
-- 使用 `--classifier convnext`。
+- 直接运行 `predict_image.py`，默认就是 `--classifier convnext` 和推荐的 ConvNeXt-Small 权重。
 
 默认输出到：
 
@@ -326,7 +395,7 @@ conda run -n opencv_env python Python/realtime_camera.py --confidence-threshold 
 
 1. OpenCV 打开摄像头。
 2. 每帧使用 YuNet 检测人脸。
-3. 每张脸裁剪后输入表情分类模型，推荐使用 ConvNeXt-Small，也可以通过 `--classifier cnn` 切换为 CNN。
+3. 每张脸裁剪后输入表情分类模型，默认使用 ConvNeXt-Small，也可以通过 `--classifier cnn` 切换为 CNN。
 4. 对最近若干帧的分类概率做平均平滑，减少标签跳动。
 5. 实时显示人脸框、表情类别和置信度。
 
@@ -382,6 +451,6 @@ Outputs/captured_images
 
 ## 注意事项
 
-- `predict_image.py` 和 `realtime_camera.py` 推荐先训练出 `Outputs/models/convnext_small_rafdb_macro_f1.pth`，再通过 `--model` 指定该权重。
+- `predict_image.py` 和 `realtime_camera.py` 默认加载 `Outputs/models/convnext_small_val_acc_wsqrt_light.pth`；只有做对比实验时才需要通过 `--model` 指定其他权重。
 - 首次使用 YuNet 时，`yunet_detector.py` 会自动下载 `face_detection_yunet_2023mar.onnx` 到 `Outputs/yunet`。
 - 如果 RAF-DB 暂时无法获取，可以保留 FER2013/FERPlus 作为备选，但最终高准确率路线优先 RAF-DB。
